@@ -27,8 +27,8 @@ internal class Program
 			processor.Uncompress(compressedImagePath, uncompressedImagePath);
 			sw.Stop();
 			Console.WriteLine("Decompression: " + sw.ElapsedMilliseconds);
-			Console.WriteLine($"Peak commit size: {MemoryMeter.PeakPrivateBytes() / (1024.0 * 1024):F2} MB");
-			Console.WriteLine($"Peak working set: {MemoryMeter.PeakWorkingSet() / (1024.0 * 1024):F2} MB");
+			// Console.WriteLine($"Peak commit size: {MemoryMeter.PeakPrivateBytes() / (1024.0 * 1024):F2} MB");
+			// Console.WriteLine($"Peak working set: {MemoryMeter.PeakWorkingSet() / (1024.0 * 1024):F2} MB");
 		}
 		catch (Exception e)
 		{
