@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Imaging;
 using System.IO;
+using System.Threading.Tasks;
 using JPEG.Images;
 using PixelFormat = JPEG.Images.PixelFormat;
 
@@ -34,62 +35,80 @@ public class JpegProcessor : IJpegProcessor
 
 	private static CompressedImage Compress(Matrix matrix, int quality = 50)
 	{
-		var allQuantizedBytes = new List<byte>();
+		var blocksY = matrix.Height / DCTSize;
+		var blocksX = matrix.Width / DCTSize;
+		
+		var blocks = new List<byte>[blocksY * blocksX];
 
-		for (var y = 0; y < matrix.Height; y += DCTSize)
+		Parallel.For(0, blocksY, by =>
 		{
-			for (var x = 0; x < matrix.Width; x += DCTSize)
+			for (var bx = 0; bx < blocksX; bx++)
 			{
+				var localBytes = new List<byte>();
+
 				foreach (var selector in new Func<Pixel, double>[] { p => p.Y, p => p.Cb, p => p.Cr })
 				{
-					var subMatrix = GetSubMatrix(matrix, y, DCTSize, x, DCTSize, selector);
+					var subMatrix = GetSubMatrix(matrix, by * DCTSize, DCTSize, bx * DCTSize, DCTSize, selector);
 					ShiftMatrixValues(subMatrix, -128);
 					var channelFreqs = DCT.DCT2D(subMatrix);
 					var quantizedFreqs = Quantize(channelFreqs, quality);
 					var quantizedBytes = ZigZagScan(quantizedFreqs);
-					allQuantizedBytes.AddRange(quantizedBytes);
+					localBytes.AddRange(quantizedBytes);
 				}
+				
+				blocks[by * blocksX + bx] = localBytes;
 			}
-		}
+		});
+		
+		var allQuantizedBytes = new List<byte>(matrix.Height * matrix.Width * 3);
+		foreach (var blockBytes in blocks)
+			allQuantizedBytes.AddRange(blockBytes);
 
-		long bitsCount;
-		Dictionary<BitsWithLength, byte> decodeTable;
-		var compressedBytes = HuffmanCodec.Encode(allQuantizedBytes, out decodeTable, out bitsCount);
+		var compressedBytes = HuffmanCodec.Encode(allQuantizedBytes, out var decodeTable, out var bitsCount);
 
 		return new CompressedImage
 		{
-			Quality = quality, CompressedBytes = compressedBytes, BitsCount = bitsCount, DecodeTable = decodeTable,
-			Height = matrix.Height, Width = matrix.Width
+			Quality = quality,
+			CompressedBytes = compressedBytes,
+			BitsCount = bitsCount,
+			DecodeTable = decodeTable,
+			Height = matrix.Height,
+			Width = matrix.Width
 		};
 	}
 
 	private static Matrix Uncompress(CompressedImage image)
 	{
 		var result = new Matrix(image.Height, image.Width);
-		using (var allQuantizedBytes =
-		       new MemoryStream(HuffmanCodec.Decode(image.CompressedBytes, image.DecodeTable, image.BitsCount)))
-		{
-			for (var y = 0; y < image.Height; y += DCTSize)
-			{
-				for (var x = 0; x < image.Width; x += DCTSize)
-				{
-					var _y = new double[DCTSize, DCTSize];
-					var cb = new double[DCTSize, DCTSize];
-					var cr = new double[DCTSize, DCTSize];
-					foreach (var channel in new[] { _y, cb, cr })
-					{
-						var quantizedBytes = new byte[DCTSize * DCTSize];
-						allQuantizedBytes.ReadAsync(quantizedBytes, 0, quantizedBytes.Length).Wait();
-						var quantizedFreqs = ZigZagUnScan(quantizedBytes);
-						var channelFreqs = DeQuantize(quantizedFreqs, image.Quality);
-						DCT.IDCT2D(channelFreqs, channel);
-						ShiftMatrixValues(channel, 128);
-					}
+		var blocksY = image.Height / DCTSize;
+		var blocksX = image.Width / DCTSize;
 
-					SetPixels(result, _y, cb, cr, PixelFormat.YCbCr, y, x);
+		var allQuantizedBytes = HuffmanCodec.Decode(image.CompressedBytes, image.DecodeTable, image.BitsCount);
+
+		Parallel.For(0, blocksY, by =>
+		{
+			for (var bx = 0; bx < blocksX; bx++)
+			{
+				var _y = new double[DCTSize, DCTSize];
+				var cb = new double[DCTSize, DCTSize];
+				var cr = new double[DCTSize, DCTSize];
+
+				foreach (var channel in new[] { _y, cb, cr })
+				{
+					var blockIndex = (by * blocksX + bx) * 3;
+					var byteStart = blockIndex * DCTSize * DCTSize + Array.IndexOf(new[] { _y, cb, cr }, channel) * DCTSize * DCTSize;
+					var quantizedBytes = new byte[DCTSize * DCTSize];
+					Array.Copy(allQuantizedBytes, byteStart, quantizedBytes, 0, quantizedBytes.Length);
+					
+					var quantizedFreqs = ZigZagUnScan(quantizedBytes);
+					var channelFreqs = DeQuantize(quantizedFreqs, image.Quality);
+					DCT.IDCT2D(channelFreqs, channel);
+					ShiftMatrixValues(channel, 128);
 				}
+				
+				SetPixels(result, _y, cb, cr, PixelFormat.YCbCr, by * DCTSize, bx * DCTSize);
 			}
-		}
+		});
 
 		return result;
 	}
