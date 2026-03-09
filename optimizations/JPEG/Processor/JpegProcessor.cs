@@ -11,16 +11,42 @@ namespace JPEG.Processor;
 
 public class JpegProcessor : IJpegProcessor
 {
-	public static readonly JpegProcessor Init = new();
+	public static readonly JpegProcessor Init = new JpegProcessor();
 	public const int CompressionQuality = 70;
 	private const int DCTSize = 8;
 
 	public void Compress(string imagePath, string compressedImagePath)
 	{
-		using var fileStream = File.OpenRead(imagePath);
-		using var bmp = (Bitmap)Image.FromStream(fileStream, false, false);
-		var imageMatrix = (Matrix)bmp;
-		//Console.WriteLine($"{bmp.Width}x{bmp.Height} - {fileStream.Length / (1024.0 * 1024):F2} MB");
+		using var bmp = new Bitmap(imagePath);
+		
+		var height = bmp.Height - bmp.Height % 8;
+		var width  = bmp.Width  - bmp.Width  % 8;
+		var imageMatrix = new Matrix(height, width);
+
+		var rect = new Rectangle(0, 0, width, height);
+		var bmpData = bmp.LockBits(rect, System.Drawing.Imaging.ImageLockMode.ReadOnly, System.Drawing.Imaging.PixelFormat.Format24bppRgb);
+
+		unsafe
+		{
+			byte* ptr = (byte*)bmpData.Scan0;
+			int stride = bmpData.Stride;
+
+			for (int y = 0; y < height; y++)
+			{
+				byte* row = ptr + y * stride;
+				for (int x = 0; x < width; x++)
+				{
+					byte b = row[x * 3 + 0];
+					byte g = row[x * 3 + 1];
+					byte r = row[x * 3 + 2];
+
+					imageMatrix.Pixels[y, x] = new Pixel(r, g, b, PixelFormat.RGB);
+				}
+			}
+		}
+
+		bmp.UnlockBits(bmpData);
+
 		var compressionResult = Compress(imageMatrix, CompressionQuality);
 		compressionResult.Save(compressedImagePath);
 	}
@@ -39,23 +65,41 @@ public class JpegProcessor : IJpegProcessor
 		var blocksX = matrix.Width / DCTSize;
 		
 		var blocks = new List<byte>[blocksY * blocksX];
-
+		
+		var _ySelector = new Func<Pixel, double>(p => p.Y);
+		var _cbSelector = new Func<Pixel, double>(p => p.Cb);
+		var _crSelector = new Func<Pixel, double>(p => p.Cr);
+		
 		Parallel.For(0, blocksY, by =>
 		{
 			for (var bx = 0; bx < blocksX; bx++)
 			{
 				var localBytes = new List<byte>();
-
-				foreach (var selector in new Func<Pixel, double>[] { p => p.Y, p => p.Cb, p => p.Cr })
-				{
-					var subMatrix = GetSubMatrix(matrix, by * DCTSize, DCTSize, bx * DCTSize, DCTSize, selector);
-					ShiftMatrixValues(subMatrix, -128);
-					var channelFreqs = DCT.DCT2D(subMatrix);
-					var quantizedFreqs = Quantize(channelFreqs, quality);
-					var quantizedBytes = ZigZagScan(quantizedFreqs);
-					localBytes.AddRange(quantizedBytes);
-				}
 				
+				// _y
+				var subMatrix = GetSubMatrix(matrix, by * DCTSize, DCTSize, bx * DCTSize, DCTSize, _ySelector);
+				ShiftMatrixValues(subMatrix, -128);
+				var channelFreqs = DCT.DCT2D(subMatrix);
+				var quantizedFreqs = Quantize(channelFreqs, quality);
+				var quantizedBytes = ZigZagScan(quantizedFreqs);
+				localBytes.AddRange(quantizedBytes);
+				
+				// cb
+				subMatrix = GetSubMatrix(matrix, by * DCTSize, DCTSize, bx * DCTSize, DCTSize, _cbSelector);
+				ShiftMatrixValues(subMatrix, -128);
+				channelFreqs = DCT.DCT2D(subMatrix);
+				quantizedFreqs = Quantize(channelFreqs, quality);
+				quantizedBytes = ZigZagScan(quantizedFreqs);
+				localBytes.AddRange(quantizedBytes);
+				
+				// cr
+				subMatrix = GetSubMatrix(matrix, by * DCTSize, DCTSize, bx * DCTSize, DCTSize, _crSelector);
+				ShiftMatrixValues(subMatrix, -128);
+				channelFreqs = DCT.DCT2D(subMatrix);
+				quantizedFreqs = Quantize(channelFreqs, quality);
+				quantizedBytes = ZigZagScan(quantizedFreqs);
+				localBytes.AddRange(quantizedBytes);
+			
 				blocks[by * blocksX + bx] = localBytes;
 			}
 		});
@@ -92,8 +136,10 @@ public class JpegProcessor : IJpegProcessor
 				var _y = new double[DCTSize, DCTSize];
 				var cb = new double[DCTSize, DCTSize];
 				var cr = new double[DCTSize, DCTSize];
-
-				foreach (var channel in new[] { _y, cb, cr })
+				
+				var channels = new double[][,] { _y, cb, cr };
+				
+				foreach (var channel in channels)
 				{
 					var blockIndex = (by * blocksX + bx) * 3;
 					var byteStart = blockIndex * DCTSize * DCTSize + Array.IndexOf(new[] { _y, cb, cr }, channel) * DCTSize * DCTSize;
@@ -112,6 +158,7 @@ public class JpegProcessor : IJpegProcessor
 
 		return result;
 	}
+	
 
 	private static void ShiftMatrixValues(double[,] subMatrix, int shiftValue)
 	{
@@ -120,7 +167,7 @@ public class JpegProcessor : IJpegProcessor
 
 		for (var y = 0; y < height; y++)
 		for (var x = 0; x < width; x++)
-			subMatrix[y, x] = subMatrix[y, x] + shiftValue;
+			subMatrix[y, x] += shiftValue;
 	}
 
 	private static void SetPixels(Matrix matrix, double[,] a, double[,] b, double[,] c, PixelFormat format,
@@ -143,7 +190,7 @@ public class JpegProcessor : IJpegProcessor
 			result[j, i] = componentSelector(matrix.Pixels[yOffset + j, xOffset + i]);
 		return result;
 	}
-
+	
 	private static IEnumerable<byte> ZigZagScan(byte[,] channelFreqs)
 	{
 		return new[]
@@ -269,4 +316,5 @@ public class JpegProcessor : IJpegProcessor
 
 		return result;
 	}
+
 }
