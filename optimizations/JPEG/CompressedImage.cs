@@ -57,6 +57,38 @@ public class CompressedImage
 			sw.Write(CompressedBytes, 0, CompressedBytes.Length);
 		}
 	}
+	
+	public static CompressedImage LoadOptimum(string path)
+	{
+		var result = new CompressedImage();
+
+		using var br = new BinaryReader(File.OpenRead(path));
+
+		result.Width = br.ReadInt32();
+		result.Height = br.ReadInt32();
+		result.Quality = br.ReadInt32();
+
+		int decodeTableSize = br.ReadInt32();
+		result.DecodeTable = new Dictionary<BitsWithLength, byte>(decodeTableSize, new BitsWithLength.Comparer());
+
+		for (int i = 0; i < decodeTableSize; i++)
+		{
+			var key = new BitsWithLength
+			{
+				Bits = br.ReadInt32(),
+				BitsCount = br.ReadInt32()
+			};
+			byte mappedByte = br.ReadByte();
+			result.DecodeTable[key] = mappedByte;
+		}
+
+		result.BitsCount = br.ReadInt64();
+
+		int compressedBytesCount = br.ReadInt32();
+		result.CompressedBytes = br.ReadBytes(compressedBytesCount);
+
+		return result;
+	}
 
 	public static CompressedImage Load(string path)
 	{
