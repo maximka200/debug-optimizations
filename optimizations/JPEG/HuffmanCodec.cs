@@ -77,21 +77,25 @@ class BitsBuffer
 	}
 }
 
-class HuffmanCodec
+public class HuffmanCodec
 {
-	public static byte[] Encode(IEnumerable<byte> data, out Dictionary<BitsWithLength, byte> decodeTable,
+	public static byte[] Encode(IEnumerable<byte> data,
+		out Dictionary<BitsWithLength, byte> decodeTable,
 		out long bitsCount)
 	{
-		var frequences = CalcFrequences(data);
+		var dataArray = data as byte[] ?? data.ToArray();
 
-		var root = BuildHuffmanTree(frequences);
+		int[] frequencies = CalcFrequences(dataArray);
 
-		var encodeTable = new BitsWithLength[byte.MaxValue + 1];
+		HuffmanNode root = BuildHuffmanTree(frequencies);
+
+		BitsWithLength[] encodeTable = new BitsWithLength[256];
 		FillEncodeTable(root, encodeTable);
 
-		var bitsBuffer = new BitsBuffer();
-		foreach (var b in data)
-			bitsBuffer.Add(encodeTable[b]);
+		BitsBuffer bitsBuffer = new BitsBuffer();
+
+		for (int i = 0; i < dataArray.Length; i++)
+			bitsBuffer.Add(encodeTable[dataArray[i]]);
 
 		decodeTable = CreateDecodeTable(encodeTable);
 
@@ -156,36 +160,47 @@ class HuffmanCodec
 		}
 	}
 
-	private static HuffmanNode BuildHuffmanTree(int[] frequences)
+	private static HuffmanNode BuildHuffmanTree(int[] frequencies)
 	{
-		var nodes = GetNodes(frequences);
+		var pq = new PriorityQueue<HuffmanNode, int>();
 
-		while (nodes.Count() > 1)
+		for (int i = 0; i < frequencies.Length; i++)
 		{
-			var firstMin = nodes.MinOrDefault(node => node.Frequency);
-			nodes = nodes.Without(firstMin);
-			var secondMin = nodes.MinOrDefault(node => node.Frequency);
-			nodes = nodes.Without(secondMin);
-			nodes = nodes.Concat(new HuffmanNode
-					{ Frequency = firstMin.Frequency + secondMin.Frequency, Left = secondMin, Right = firstMin }
-				.ToEnumerable());
+			if (frequencies[i] > 0)
+			{
+				pq.Enqueue(new HuffmanNode
+				{
+					Frequency = frequencies[i],
+					LeafLabel = (byte)i
+				}, frequencies[i]);
+			}
 		}
 
-		return nodes.First();
+		while (pq.Count > 1)
+		{
+			var a = pq.Dequeue();
+			var b = pq.Dequeue();
+
+			var parent = new HuffmanNode
+			{
+				Frequency = a.Frequency + b.Frequency,
+				Left = a,
+				Right = b
+			};
+
+			pq.Enqueue(parent, parent.Frequency);
+		}
+
+		return pq.Dequeue();
 	}
 
-	private static IEnumerable<HuffmanNode> GetNodes(int[] frequences)
+	private static int[] CalcFrequences(byte[] data)
 	{
-		return Enumerable.Range(0, byte.MaxValue + 1)
-			.Select(num => new HuffmanNode { Frequency = frequences[num], LeafLabel = (byte)num })
-			.Where(node => node.Frequency > 0)
-			.ToArray();
-	}
+		var result = new int[256];
 
-	private static int[] CalcFrequences(IEnumerable<byte> data)
-	{
-		var result = new int[byte.MaxValue + 1];
-		Parallel.ForEach(data, b => Interlocked.Increment(ref result[b]));
+		for (int i = 0; i < data.Length; i++)
+			result[data[i]]++;
+
 		return result;
 	}
 }
