@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Imaging;
@@ -14,33 +15,42 @@ public class JpegProcessor : IJpegProcessor
 	public static readonly JpegProcessor Init = new JpegProcessor();
 	public const int CompressionQuality = 70;
 	private const int DCTSize = 8;
+	private static readonly ConcurrentDictionary<int, int[,]> QuantizationCache = new();
 
+	private static int[,] GetQuantizationMatrixCached(int quality)
+	{
+		return QuantizationCache.GetOrAdd(quality, q => GetQuantizationMatrix(q));
+	}
+	
 	public void Compress(string imagePath, string compressedImagePath)
 	{
 		using var bmp = new Bitmap(imagePath);
-		
+
 		int height = bmp.Height - bmp.Height % 8;
 		int width  = bmp.Width  - bmp.Width  % 8;
 		var imageMatrix = new Matrix(height, width);
 
 		var rect = new Rectangle(0, 0, width, height);
-		var bmpData = bmp.LockBits(rect, System.Drawing.Imaging.ImageLockMode.ReadOnly, System.Drawing.Imaging.PixelFormat.Format24bppRgb);
+		var bmpData = bmp.LockBits(rect, ImageLockMode.ReadOnly, System.Drawing.Imaging.PixelFormat.Format24bppRgb);
 
 		unsafe
 		{
 			byte* ptr = (byte*)bmpData.Scan0;
 			int stride = bmpData.Stride;
+			
+			var span = imageMatrix.PixelsSpan;
 
 			for (int y = 0; y < height; y++)
 			{
 				byte* row = ptr + y * stride;
+
 				for (int x = 0; x < width; x++)
 				{
 					byte b = row[x * 3 + 0];
 					byte g = row[x * 3 + 1];
 					byte r = row[x * 3 + 2];
-
-					imageMatrix.Pixels[y, x] = new Pixel(r, g, b, PixelFormat.RGB);
+					
+					span[y * width + x] = new Pixel(r, g, b, PixelFormat.RGB);
 				}
 			}
 		}
@@ -62,7 +72,7 @@ public class JpegProcessor : IJpegProcessor
 	private static CompressedImage Compress(Matrix matrix, int quality = 50)
 	{
 		int blocksY = matrix.Height / DCTSize;
-		var blocksX = matrix.Width / DCTSize;
+		int blocksX = matrix.Width / DCTSize;
 		
 		List<byte>[] blocks = new List<byte>[blocksY * blocksX];
 		
@@ -104,7 +114,7 @@ public class JpegProcessor : IJpegProcessor
 			}
 		});
 		
-		var allQuantizedBytes = new List<byte>(matrix.Height * matrix.Width * 3);
+		List<byte> allQuantizedBytes = new List<byte>(matrix.Height * matrix.Width * 3);
 		foreach (var blockBytes in blocks)
 			allQuantizedBytes.AddRange(blockBytes);
 
@@ -123,7 +133,7 @@ public class JpegProcessor : IJpegProcessor
 
 	private static Matrix Uncompress(CompressedImage image)
 	{
-		Matrix result = new Matrix(image.Height, image.Width);
+		var result = new Matrix(image.Height, image.Width);
 		int blocksY = image.Height / DCTSize;
 		int blocksX = image.Width / DCTSize;
 
@@ -136,23 +146,35 @@ public class JpegProcessor : IJpegProcessor
 				var _y = new double[DCTSize, DCTSize];
 				var cb = new double[DCTSize, DCTSize];
 				var cr = new double[DCTSize, DCTSize];
-				
+
 				var channels = new double[][,] { _y, cb, cr };
-				
-				foreach (var channel in channels)
+
+				for (int c = 0; c < 3; c++)
 				{
-					var blockIndex = (by * blocksX + bx) * 3;
-					var byteStart = blockIndex * DCTSize * DCTSize + Array.IndexOf(new[] { _y, cb, cr }, channel) * DCTSize * DCTSize;
+					var channel = channels[c];
+
+					int blockIndex = (by * blocksX + bx) * 3;
+					int byteStart = blockIndex * DCTSize * DCTSize + c * DCTSize * DCTSize;
+
 					var quantizedBytes = new byte[DCTSize * DCTSize];
 					Array.Copy(allQuantizedBytes, byteStart, quantizedBytes, 0, quantizedBytes.Length);
-					
+
 					var quantizedFreqs = ZigZagUnScan(quantizedBytes);
 					var channelFreqs = DeQuantize(quantizedFreqs, image.Quality);
 					DCT.IDCT2D(channelFreqs, channel);
 					ShiftMatrixValues(channel, 128);
 				}
 				
-				SetPixels(result, _y, cb, cr, PixelFormat.YCbCr, by * DCTSize, bx * DCTSize);
+				for (int y = 0; y < DCTSize; y++)
+				{
+					for (int x = 0; x < DCTSize; x++)
+					{
+						Span<Pixel> localSpan = result.PixelsSpan;
+						int globalY = by * DCTSize + y;
+						int globalX = bx * DCTSize + x;
+						localSpan[globalY * image.Width + globalX] = new Pixel(_y[y, x], cb[y, x], cr[y, x], PixelFormat.YCbCr);
+					}
+				}
 			}
 		});
 
@@ -165,8 +187,8 @@ public class JpegProcessor : IJpegProcessor
 		int height = subMatrix.GetLength(0);
 		int width = subMatrix.GetLength(1);
 
-		for (var y = 0; y < height; y++)
-		for (var x = 0; x < width; x++)
+		for (int y = 0; y < height; y++)
+		for (int x = 0; x < width; x++)
 			subMatrix[y, x] += shiftValue;
 	}
 
@@ -178,7 +200,7 @@ public class JpegProcessor : IJpegProcessor
 
 		for (int y = 0; y < height; y++)
 		for (int x = 0; x < width; x++)
-			matrix.Pixels[yOffset + y, xOffset + x] = new Pixel(a[y, x], b[y, x], c[y, x], format);
+			matrix[yOffset + y, xOffset + x] = new Pixel(a[y, x], b[y, x], c[y, x], format);
 	}
 
 	private static double[,] GetSubMatrix(Matrix matrix, int yOffset, int yLength, int xOffset, int xLength,
@@ -187,7 +209,7 @@ public class JpegProcessor : IJpegProcessor
 		double[,] result = new double[yLength, xLength];
 		for (int j = 0; j < yLength; j++)
 		for (int i = 0; i < xLength; i++)
-			result[j, i] = componentSelector(matrix.Pixels[yOffset + j, xOffset + i]);
+			result[j, i] = componentSelector(matrix[yOffset + j, xOffset + i]);
 		return result;
 	}
 	
@@ -255,15 +277,17 @@ public class JpegProcessor : IJpegProcessor
 
 	private static byte[,] Quantize(double[,] channelFreqs, int quality)
 	{
-		byte[,] result = new byte[channelFreqs.GetLength(0), channelFreqs.GetLength(1)];
-		int width = channelFreqs.GetLength(1);
 		int height = channelFreqs.GetLength(0);
-		var quantizationMatrix = GetQuantizationMatrix(quality);
-		for (int y = 0; y < width; y++)
+		int width = channelFreqs.GetLength(1);
+
+		byte[,] result = new byte[height, width];
+		int[,] quant = GetQuantizationMatrixCached(quality);
+
+		for (int y = 0; y < height; y++)
 		{
-			for (int x = 0; x < height; x++)
+			for (int x = 0; x < width; x++)
 			{
-				result[y, x] = (byte)(channelFreqs[y, x] / quantizationMatrix[y, x]);
+				result[y, x] = (byte)(channelFreqs[y, x] / quant[y, x]);
 			}
 		}
 
@@ -272,18 +296,18 @@ public class JpegProcessor : IJpegProcessor
 
 	private static double[,] DeQuantize(byte[,] quantizedBytes, int quality)
 	{
-		double[,] result = new double[quantizedBytes.GetLength(0), quantizedBytes.GetLength(1)];
-		int width = quantizedBytes.GetLength(1);
 		int height = quantizedBytes.GetLength(0);
-		var quantizationMatrix = GetQuantizationMatrix(quality);
+		int width = quantizedBytes.GetLength(1);
+
+		var quant = GetQuantizationMatrixCached(quality);
+
+		double[,] result = new double[height, width];
 
 		for (int y = 0; y < width; y++)
 		{
 			for (int x = 0; x < height; x++)
 			{
-				result[y, x] =
-					((sbyte)quantizedBytes[y, x]) *
-					quantizationMatrix[y, x]; //NOTE cast to sbyte not to loose negative numbers
+				result[y, x] = ((sbyte)quantizedBytes[y, x]) * quant[y, x];
 			}
 		}
 
@@ -321,5 +345,45 @@ public class JpegProcessor : IJpegProcessor
 
 		return result;
 	}
+	
+	public static unsafe Matrix FromBitmap(Bitmap bmp)
+	{
+		int height = bmp.Height - bmp.Height % 8;
+		int width  = bmp.Width  - bmp.Width  % 8;
 
+		var matrix = new Matrix(height, width);
+
+		var rect = new Rectangle(0, 0, width, height);
+
+		var data = bmp.LockBits(
+			rect,
+			ImageLockMode.ReadOnly,
+			System.Drawing.Imaging.PixelFormat.Format24bppRgb);
+
+		try
+		{
+			byte* ptr = (byte*)data.Scan0;
+			int stride = data.Stride;
+
+			for (int y = 0; y < height; y++)
+			{
+				byte* row = ptr + y * stride;
+
+				for (int x = 0; x < width; x++)
+				{
+					byte b = row[x * 3 + 0];
+					byte g = row[x * 3 + 1];
+					byte r = row[x * 3 + 2];
+
+					matrix[y, x] = new Pixel(r, g, b, PixelFormat.RGB);
+				}
+			}
+		}
+		finally
+		{
+			bmp.UnlockBits(data);
+		}
+
+		return matrix;
+	}
 }

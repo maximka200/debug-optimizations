@@ -6,7 +6,7 @@ using JPEG.Utilities;
 
 namespace JPEG;
 
-class HuffmanNode
+public class HuffmanNode
 {
 	public byte? LeafLabel { get; set; }
 	public int Frequency { get; set; }
@@ -45,8 +45,8 @@ class BitsBuffer
 
 	public void Add(BitsWithLength bitsWithLength)
 	{
-		var bitsCount = bitsWithLength.BitsCount;
-		var bits = bitsWithLength.Bits;
+		int bitsCount = bitsWithLength.BitsCount;
+		int bits = bitsWithLength.Bits;
 
 		int neededBits = 8 - unfinishedBits.BitsCount;
 		while (bitsCount >= neededBits)
